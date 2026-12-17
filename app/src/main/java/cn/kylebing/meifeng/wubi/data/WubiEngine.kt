@@ -21,6 +21,13 @@ class WubiEngine private constructor() {
     @Volatile var isReady = false
         private set
 
+    // 备注索引在后台建完后刷新候选栏
+    var onDictionaryReady: (() -> Unit)? = null
+
+    fun notifyDictionaryReady() {
+        onDictionaryReady?.invoke()
+    }
+
     private var lastCommit: String = ""
     /// 四码打满且无候选时，Rime 不再收字母；多出来的英文攒在这里，标点时一并上屏
     private var unmatchedOverflow: String = ""
@@ -291,11 +298,12 @@ class WubiEngine private constructor() {
             return List(rime.size) { "" }
         }
         val input = typedCode(preedit)
-        val notes = runCatching { DictIndex.shared.displayNotes(rime.map { it.text }, input) }
-            .getOrDefault(emptyList())
+        // 索引没好就先出字，备注等后台建完再补
+        val notes = runCatching { DictIndex.shared.notesIfLoaded(rime.map { it.text }, input) }
+            .getOrNull()
         return rime.indices.map { index ->
             val value = rime[index].comment.trim()
-            if (value.isNotEmpty()) value else notes.getOrElse(index) { "" }
+            if (value.isNotEmpty()) value else notes?.getOrElse(index) { "" }.orEmpty()
         }
     }
 

@@ -1,10 +1,11 @@
 package cn.kylebing.meifeng.wubi.data
 
-/** 标点由键盘自己处理，符号与 iOS / macOS half_shape 一致 */
+/** 标点由键盘自己处理。括号和引号默认成对上屏，光标停在中间 */
 object PunctuationPrefs {
     enum class Mode(val raw: String, val title: String) {
         Direct("direct", "直接上屏"),
-        Candidates("candidates", "候选列表");
+        Candidates("candidates", "候选列表"),
+        Pair("pair", "成对输出");
 
         companion object {
             fun from(raw: String?) = entries.firstOrNull { it.raw == raw } ?: Direct
@@ -16,17 +17,17 @@ object PunctuationPrefs {
     val items = listOf(
         Item(",", listOf("，")),
         Item(".", listOf("。")),
-        Item("<", listOf("《")),
-        Item(">", listOf("》")),
+        Item("<", listOf("《"), Mode.Pair),
+        Item(">", listOf("》"), Mode.Pair),
         Item("/", listOf("/")),
         Item("?", listOf("？")),
         Item(";", listOf("；")),
         Item(":", listOf("：")),
-        Item("'", listOf("‘", "’")),
-        Item("\"", listOf("“", "”")),
+        Item("'", listOf("‘", "’"), Mode.Pair),
+        Item("\"", listOf("“", "”"), Mode.Pair),
         Item("\\", listOf("、")),
         Item("|", listOf("|")),
-        Item("`", listOf("`")),
+        Item("`", listOf("`"), Mode.Pair),
         Item("~", listOf("~")),
         Item("!", listOf("！")),
         Item("@", listOf("@")),
@@ -36,21 +37,22 @@ object PunctuationPrefs {
         Item("^", listOf("……")),
         Item("&", listOf("&")),
         Item("*", listOf("*")),
-        Item("(", listOf("（")),
-        Item(")", listOf("）")),
+        Item("(", listOf("（"), Mode.Pair),
+        Item(")", listOf("）"), Mode.Pair),
         Item("-", listOf("-")),
         Item("_", listOf("——")),
         Item("+", listOf("+")),
         Item("=", listOf("=")),
-        Item("[", listOf("【")),
-        Item("]", listOf("】")),
-        Item("{", listOf("「")),
-        Item("}", listOf("」"))
+        Item("[", listOf("【"), Mode.Pair),
+        Item("]", listOf("】"), Mode.Pair),
+        Item("{", listOf("「"), Mode.Pair),
+        Item("}", listOf("」"), Mode.Pair)
     )
 
     fun item(forKey: String) = items.firstOrNull { it.key == forKey }
 
     fun mode(key: String): Mode {
+        migratePairDefaultsIfNeeded()
         val stored = AppPaths.prefs.getString("punct.mode.$key", null)
         return if (stored != null) Mode.from(stored) else item(key)?.defaultMode ?: Mode.Direct
     }
@@ -86,6 +88,51 @@ object PunctuationPrefs {
     }
 
     fun parseSymbols(text: String) = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+    // 字母页是 "("，数字页可能直接是 "（"。两种都能找到设置项
+    fun prefsKey(input: String): String? {
+        if (item(input) != null) return input
+        items.firstOrNull { symbols(it.key).contains(input) }?.let { return it.key }
+        return items.firstOrNull { it.symbols.contains(input) }?.key
+    }
+
+    // 当前是成对输出时返回左右符号
+    fun pairedCommit(input: String): Pair<String, String>? {
+        val key = prefsKey(input) ?: return null
+        if (mode(key) != Mode.Pair) return null
+        return pairSymbols(key, symbols(key))
+    }
+
+    // 两项及以上取前两项；只有一侧时按已知括号补上另一半
+    fun pairSymbols(key: String, symbols: List<String>): Pair<String, String>? {
+        if (symbols.size >= 2) return symbols[0] to symbols[1]
+        val token = symbols.firstOrNull() ?: key
+        return wrappingPairs.firstOrNull { it.first == token || it.second == token }
+    }
+
+    private val wrappingPairs = listOf(
+        "（" to "）", "《" to "》", "【" to "】", "「" to "」", "『" to "』", "〈" to "〉",
+        "“" to "”", "‘" to "’",
+        "(" to ")", "[" to "]", "{" to "}", "<" to ">",
+        "\"" to "\"", "'" to "'", "`" to "`"
+    )
+
+    // 旧版本把成对符号存成了直接上屏。清掉这些记录后，默认成对才会生效
+    private var didMigratePairDefaults = false
+
+    private fun migratePairDefaultsIfNeeded() {
+        if (didMigratePairDefaults) return
+        didMigratePairDefaults = true
+        val prefs = AppPaths.prefs
+        if (prefs.getBoolean("punct.pairDefault.v1", false)) return
+        val edit = prefs.edit()
+        items.filter { it.defaultMode == Mode.Pair }.forEach { item ->
+            if (prefs.getString("punct.mode.${item.key}", null) == Mode.Direct.raw) {
+                edit.remove("punct.mode.${item.key}")
+            }
+        }
+        edit.putBoolean("punct.pairDefault.v1", true).commit()
+    }
 
     class PairState {
         private val closingNext = mutableMapOf<String, Boolean>()

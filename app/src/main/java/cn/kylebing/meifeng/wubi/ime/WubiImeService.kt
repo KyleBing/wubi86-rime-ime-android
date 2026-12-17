@@ -8,7 +8,9 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.content.Intent
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -39,6 +41,9 @@ class WubiImeService : InputMethodService(), KeyboardListener {
     private var rankRows = mutableListOf<RankEdit>()
     private var rankDirty = false
     private var rankCode = ""
+    private var rankDeployWasPending = false
+    private val rankReverts = mutableListOf<RankRevert>()
+    private var addWordInsert = 0
     private var lastSyncedInputType: Int? = null
 
     data class RankEdit(
@@ -54,6 +59,10 @@ class WubiImeService : InputMethodService(), KeyboardListener {
     override fun onCreate() {
         super.onCreate()
         AppPaths.init(this)
+        engine.onDictionaryReady = {
+            if (::keyboard.isInitialized && !keyboard.rankVisible) publish()
+        }
+        DictIndex.shared.preload()
         engine.post { engine.start() }
     }
 
@@ -207,7 +216,7 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         }
         val wantsEnglish = wantsEnglish(info)
         if (keyboard.english == wantsEnglish) return
-        if (keyboard.rankVisible) finishRank()
+        if (keyboard.rankVisible) finishRank(reload = rankDirty)
         if (keyboard.pickingHanzi) keyboard.endPick()
         if (keyboard.addWord) keyboard.endAddWord()
         keyboard.setEnglishMode(wantsEnglish)
@@ -342,7 +351,7 @@ class WubiImeService : InputMethodService(), KeyboardListener {
 
     override fun onAddWord() {
         if (keyboard.rankVisible) {
-            finishRank()
+            finishRank(reload = rankDirty)
             return
         }
         val initial = displayed.firstOrNull().orEmpty()
@@ -386,10 +395,14 @@ class WubiImeService : InputMethodService(), KeyboardListener {
     override fun onSaveAddWord() {
         val code = keyboard.addWordCode
         val text = keyboard.addWordText
+        val insertAt = keyboard.sameInsert
         if (code.isEmpty() || text.isEmpty()) return
         keyboard.endAddWord()
         engine.post {
-            val saved = runCatching { UserDictWriter.addEntry(UserDictEntry(code, text)) }.isSuccess
+            val weights = sameCodeWeights(code, text)
+            val weight = if (weights.isEmpty()) null
+            else CandidateRankWeight.inserted(insertAt, weights, KeyboardPrefs.candidateRankStep)
+            val saved = runCatching { UserDictWriter.addEntry(UserDictEntry(code, text, weight)) }.isSuccess
             if (saved) {
                 val deployed = engine.redeploy()
                 UserDictWriter.consumeNeedsDeploy()
@@ -403,15 +416,20 @@ class WubiImeService : InputMethodService(), KeyboardListener {
     override fun onAddWordChanged() {
         if (!keyboard.addWord) {
             keyboard.sameCode = emptyList()
+            keyboard.sameWeights = emptyList()
+            addWordInsert = 0
             return
         }
         val code = keyboard.addWordCode
         val highlight = keyboard.addWordText
         engine.post {
-            val same = engine.lookupTexts(code)
+            val peers = sameCodePeers(code, highlight)
             handler.post {
                 if (!keyboard.addWord) return@post
-                keyboard.sameCode = same
+                keyboard.sameCode = peers.map { it.first }
+                keyboard.sameWeights = peers.map { it.second }
+                if (addWordInsert > peers.size) addWordInsert = peers.size
+                keyboard.sameInsert = addWordInsert
                 keyboard.sameHighlight = highlight
                 onHeightChanged(keyboard.contentHeight)
                 keyboard.invalidate()
@@ -419,20 +437,59 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         }
     }
 
-    override fun onRank() {
-        if (keyboard.rankVisible) {
-            finishRank()
-            return
+    override fun onChooseInsert(index: Int) {
+        addWordInsert = index.coerceIn(0, keyboard.sameCode.size)
+        keyboard.sameInsert = addWordInsert
+        keyboard.invalidate()
+    }
+
+    override fun onOpenSection(id: String) {
+        cn.kylebing.meifeng.wubi.ui.MenuNav.pending = id
+        val intent = Intent(this, cn.kylebing.meifeng.wubi.ui.MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("menu", id)
         }
+        startActivity(intent)
+        keyboard.menuVisible = false
+    }
+
+    // 同码词按权重从高到低。正在改的用户词不算占位
+    private fun sameCodePeers(code: String, replacing: String): List<Pair<String, Int>> {
+        val word = replacing.trim()
+        return DictIndex.shared.exact(code).mapNotNull { entry ->
+            if (word.isNotEmpty() && entry.text == word && entry.fileName == "wubi86_jidian_user.dict.yaml") {
+                null
+            } else {
+                entry.text to if (entry.weight > 0) entry.weight else 0
+            }
+        }
+    }
+
+    private fun sameCodeWeights(code: String, replacing: String) = sameCodePeers(code, replacing).map { it.second }
+
+    override fun onRank() {
+        if (keyboard.rankVisible) return
         beginRank()
     }
 
     override fun onReorder(from: Int, to: Int) {
         if (from !in rankRows.indices || from == to) return
+        val source = rankRows[from]
+        if (source.fileName.isEmpty()) {
+            publishRank("「${source.text}」不在词库里，不能改权重。", RankStatusTone.Warning)
+            return
+        }
         val step = KeyboardPrefs.candidateRankStep
         val weights = rankRows.map { it.weight }
         val newWeight = CandidateRankWeight.placed(weights, from, to, step) ?: return
+        val oldWeight = source.weight
+        val hadWeight = source.hasWeight
+        if (newWeight == oldWeight && hadWeight) {
+            publishRank("幅度 $step 没有拉开「${source.text}」和旁边候选的差距。", RankStatusTone.Warning)
+            return
+        }
         val moving = rankRows.removeAt(from)
+        rememberRankRevert(moving)
         moving.weight = newWeight
         moving.hasWeight = true
         moving.edited = true
@@ -446,10 +503,20 @@ class WubiImeService : InputMethodService(), KeyboardListener {
             newWeight
         )
         rankDirty = true
-        publishRank("「${moving.text}」权重 → $newWeight。点完成后重新加载。")
+        if (index == to) {
+            val shownOld = if (hadWeight) oldWeight.toString() else "无"
+            publishRank("「${moving.text}」权重 $shownOld → $newWeight。点确认后重新加载词库。")
+        } else {
+            publishRank(
+                "幅度 $step 大于和旁边候选的差距，「${moving.text}」现在是第 ${index + 1} 位，权重 $newWeight。",
+                RankStatusTone.Warning
+            )
+        }
     }
 
-    override fun onFinishRank() = finishRank()
+    override fun onFinishRank() = finishRank(reload = rankDirty)
+
+    override fun onCancelRank() = cancelRank()
 
     override fun onHeightChanged(height: Int) {
         syncKeyboardHeight()
@@ -484,7 +551,10 @@ class WubiImeService : InputMethodService(), KeyboardListener {
             handler.post {
                 if (!flushed.isNullOrEmpty()) insertCommitted(flushed)
                 applyPaint(paint)
-                if (shouldPunct(text)) applyPunct(text)
+                // 数字行上的小数点始终半角，不走标点里的句号
+                if (text == ".") insertCommitted(text)
+                else if (shouldPunct(text)) applyPunct(text)
+                else if (commitPair(text)) Unit
                 else if (keyboard.addWord) keyboard.appendAddWordText(text)
                 else insertCommitted(text)
             }
@@ -575,11 +645,27 @@ class WubiImeService : InputMethodService(), KeyboardListener {
                 deliverCommit(false, text)
                 return@post
             }
+            val pair = PunctuationPrefs.pairedCommit(text)
+            if (pair != null && composing) engine.clearComposition()
+            val paint = if (pair != null && composing) engine.paint() else null
             handler.post {
-                insertCommitted(text)
-                maybeCloseSymbol(text)
+                if (paint != null) applyPaint(paint)
+                if (!commitPair(text)) {
+                    insertCommitted(text)
+                    maybeCloseSymbol(text)
+                }
             }
         }
+    }
+
+    // 成对符号一次写下左右，光标退到中间。造词没有独立光标，整对写进词条
+    private fun commitPair(text: String): Boolean {
+        if (keyboard.english) return false
+        if (text.length == 1 && text[0].isLetterOrDigit()) return false
+        val pair = PunctuationPrefs.pairedCommit(text) ?: return false
+        val back = if (keyboard.addWord) 0 else pair.second.length
+        commitPunct(pair.first + pair.second, cursorBack = back)
+        return true
     }
 
     private fun shouldPunct(text: String, composing: Boolean = false): Boolean {
@@ -597,7 +683,15 @@ class WubiImeService : InputMethodService(), KeyboardListener {
             commitPunct(t, replace, stay = keyboard.page == KeyboardPage.Numbers && !replace && (key == "." || key == ":"))
             return
         }
-        if (mode == PunctuationPrefs.Mode.Direct || keyboard.addWord) {
+        if (mode == PunctuationPrefs.Mode.Pair) {
+            val pair = PunctuationPrefs.pairSymbols(key, symbols)
+            if (pair != null) {
+                val back = if (keyboard.addWord) 0 else pair.second.length
+                commitPunct(pair.first + pair.second, cursorBack = back)
+                return
+            }
+        }
+        if (mode == PunctuationPrefs.Mode.Direct || mode == PunctuationPrefs.Mode.Pair || keyboard.addWord) {
             commitPunct(quotePair.directSymbol(key, symbols))
             return
         }
@@ -635,9 +729,10 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         return if (caretTail.isNotEmpty()) caretTail.takeLast(limit) else null
     }
 
-    private fun commitPunct(text: String, replace: Boolean = false, stay: Boolean = false) {
+    private fun commitPunct(text: String, replace: Boolean = false, stay: Boolean = false, cursorBack: Int = 0) {
         punctSymbols = emptyList()
-        val leave = keyboard.page != KeyboardPage.Letters
+        // 拨号盘留在当前页，方便连续输入数字
+        val leave = keyboard.page == KeyboardPage.Numbers || keyboard.page == KeyboardPage.Symbols
         if (replace) {
             if (keyboard.addWord && !keyboard.editingCode) keyboard.deleteAddWord()
             else {
@@ -646,13 +741,26 @@ class WubiImeService : InputMethodService(), KeyboardListener {
             }
         }
         insertCommitted(text)
+        // 成对符号上屏后，光标从末尾退回后半段之前
+        if (cursorBack > 0 && !keyboard.addWord) {
+            val drop = minOf(cursorBack, caretTail.length)
+            if (drop > 0) caretTail = caretTail.dropLast(drop)
+            val back = cursorBack
+            handler.post {
+                val ic = currentInputConnection ?: return@post
+                val extracted = ic.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 100000 }, 0)
+                val start = extracted?.selectionStart ?: -1
+                if (start >= back) ic.setSelection(start - back, start - back)
+            }
+        }
         refreshCandidates()
         if (leave && !stay) maybeCloseSymbol(text)
     }
 
     private fun maybeCloseSymbol(text: String) {
         if (!KeyboardPrefs.closesSymbolPageAfterInput) return
-        if (keyboard.page == KeyboardPage.Letters) return
+        // 纯数字拨号盘不自动回字母；数字页上的小数点和冒号也留在本页
+        if (keyboard.page != KeyboardPage.Numbers && keyboard.page != KeyboardPage.Symbols) return
         if (keyboard.page == KeyboardPage.Numbers && (text == "." || text == ":")) return
         handler.post { keyboard.setPage(KeyboardPage.Letters) }
     }
@@ -863,6 +971,8 @@ class WubiImeService : InputMethodService(), KeyboardListener {
     private fun beginRank() {
         if (!canRank()) return
         rankDirty = false
+        rankDeployWasPending = AppPaths.prefs.getBoolean(UserDictWriter.NEEDS_DEPLOY_KEY, false)
+        rankReverts.clear()
         rankCode = keyboard.preedit
         rankRows.clear()
         displayed.forEachIndexed { i, raw ->
@@ -883,26 +993,58 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         keyboard.rankVisible = true
         keyboard.expandVisible = false
         keyboard.rankCode = rankCode
-        publishRank("拖动一行调整顺序。幅度是相对旁边那条候选的权重差。")
+        val adjustable = rankRows.count { it.fileName.isNotEmpty() }
+        when {
+            rankRows.isEmpty() -> publishRank("没有可以排序的候选。", RankStatusTone.Warning)
+            adjustable == 0 -> publishRank("这些候选不在词库里，不能改权重。", RankStatusTone.Warning)
+            else -> publishRank("")
+        }
     }
 
-    private fun publishRank(status: String) {
+    private fun publishRank(status: String, tone: RankStatusTone = RankStatusTone.Neutral) {
         keyboard.rankRows = rankRows.map {
             RankRow(it.text, if (KeyboardPrefs.showCommentInPanel) it.comment else "", if (it.hasWeight) it.weight.toString() else "—", it.fileName.isNotEmpty(), it.edited)
         }
         keyboard.rankStatus = status
+        keyboard.rankStatusTone = tone
         keyboard.rankCode = rankCode
         keyboard.invalidate()
     }
 
-    private fun finishRank() {
-        val dirty = rankDirty
+    // 同一行只记第一次拖动前的原文，取消时整行写回去
+    private fun rememberRankRevert(row: RankEdit) {
+        if (row.fileName.isEmpty() || row.lineIndex < 0) return
+        val file = java.io.File(AppPaths.userDir, row.fileName)
+        if (rankReverts.any { it.file.path == file.path && it.lineIndex == row.lineIndex }) return
+        val line = runCatching { file.readLines().getOrNull(row.lineIndex) }.getOrNull() ?: return
+        rankReverts.add(RankRevert(file, row.lineIndex, line))
+    }
+
+    private fun cancelRank() {
+        val reverts = rankReverts.toList()
+        rankReverts.clear()
+        if (reverts.isNotEmpty()) {
+            reverts.groupBy { it.file }.forEach { (file, items) ->
+                val lines = file.readLines().toMutableList()
+                items.forEach { item ->
+                    if (item.lineIndex in lines.indices) lines[item.lineIndex] = item.line
+                }
+                file.writeText(lines.joinToString("\n", postfix = "\n"))
+            }
+            if (!rankDeployWasPending) UserDictWriter.consumeNeedsDeploy()
+        }
+        rankDirty = false
+        finishRank(reload = false)
+    }
+
+    private fun finishRank(reload: Boolean) {
         val code = rankCode
         rankDirty = false
+        rankReverts.clear()
         rankRows.clear()
         keyboard.rankVisible = false
         engine.post {
-            if (dirty) {
+            if (reload) {
                 val ok = engine.redeploy()
                 UserDictWriter.consumeNeedsDeploy()
                 if (!ok) UserDictWriter.markNeedsDeploy()
@@ -914,3 +1056,5 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         }
     }
 }
+
+private data class RankRevert(val file: java.io.File, val lineIndex: Int, val line: String)

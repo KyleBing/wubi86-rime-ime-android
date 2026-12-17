@@ -59,8 +59,11 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -85,11 +88,13 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import cn.kylebing.meifeng.wubi.R
 import cn.kylebing.meifeng.wubi.data.AppPaths
+import cn.kylebing.meifeng.wubi.data.CandidateCodeStyle
 import cn.kylebing.meifeng.wubi.data.KeyboardPrefs
 import cn.kylebing.meifeng.wubi.data.PhoneKeyboardLayout
 import cn.kylebing.meifeng.wubi.data.PunctuationPrefs
@@ -105,6 +110,10 @@ import cn.kylebing.meifeng.wubi.sync.WubiCloudConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+object MenuNav {
+    var pending by mutableStateOf<String?>(null)
+}
 
 private enum class Section(val title: String, val icon: ImageVector) {
     Enable("启用键盘", Icons.Outlined.Keyboard),
@@ -128,6 +137,17 @@ fun SetupGuideScreen() {
         val code = if (android.os.Build.VERSION.SDK_INT >= 28) p.longVersionCode else @Suppress("DEPRECATION") p.versionCode.toLong()
         "${p.versionName} ($code)"
     } catch (_: Exception) { "1.0.0" }
+
+    LaunchedEffect(MenuNav.pending) {
+        when (MenuNav.pending) {
+            "look" -> current = Section.Look
+            "input" -> current = Section.Input
+            "lexicon" -> current = Section.Lexicon
+            "account" -> current = Section.Account
+            else -> return@LaunchedEffect
+        }
+        MenuNav.pending = null
+    }
 
     // 子页返回 true 表示已处理；否则退回首页
     BackHandler(enabled = current != null) {
@@ -186,28 +206,32 @@ private fun HomeList(version: String, open: (Section) -> Unit) {
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text("玫枫五笔", style = MaterialTheme.typography.titleMedium)
-                    // 副标题与 iOS 一致，版本号紧挨在下方小字
                     Text("Rime 五笔输入法", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(version, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
         item {
             SettingsCard(title = "输入测试") {
-                OutlinedTextField(
+                // 测试框不要描边，直接写在卡片上
+                TextField(
                     value = test,
                     onValueChange = { test = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                     placeholder = { Text("在此输入以测试键盘…") },
-                    minLines = 3
+                    minLines = 3,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    )
                 )
-                TextButton(onClick = { test = "" }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("清空") }
-                Text(
-                    "点输入框后，在系统键盘列表选「玫枫五笔」。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                TextButton(
+                    onClick = { test = "" },
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 4.dp)
+                ) { Text("清空") }
             }
         }
         item {
@@ -227,6 +251,16 @@ private fun HomeList(version: String, open: (Section) -> Unit) {
                     }
                 }
             }
+        }
+        item {
+            // 跟 iOS 设置列表一样，版本号单独居中放在最下面
+            Text(
+                version,
+                Modifier.fillMaxWidth().padding(top = 20.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
@@ -264,22 +298,33 @@ private fun LookPage() {
     var center by remember { mutableStateOf(KeyboardPrefs.centerCandidatesOnWideScreen) }
     var accent by remember { mutableStateOf(KeyboardPrefs.accentColorHex) }
     var phoneLayout by remember { mutableStateOf(KeyboardPrefs.phoneLayout) }
+    var numberRow by remember { mutableStateOf(KeyboardPrefs.phoneNumberRowEnabled) }
+    var digitsAbove by remember { mutableStateOf(KeyboardPrefs.phoneDigitsAboveCandidates) }
+    var codeStyle by remember { mutableStateOf(KeyboardPrefs.candidateCodeStyle) }
+    var symbolSize by remember { mutableIntStateOf(KeyboardPrefs.secondarySymbolSizeLevel) }
+    var symbolFollow by remember { mutableStateOf(KeyboardPrefs.secondarySymbolFollowsTitleColor) }
+    var symbolHex by remember { mutableStateOf(KeyboardPrefs.secondarySymbolColorHex) }
     var bottomPad by remember { mutableIntStateOf(KeyboardPrefs.bottomPadDp) }
     var heightScale by remember { mutableIntStateOf(KeyboardPrefs.heightScalePercent) }
+    var confirmRestore by remember { mutableStateOf(false) }
 
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             SettingsCard(title = "键盘布局") {
-                PhoneLayoutSchemePicker(phoneLayout) {
+                PhoneLayoutSchemePicker(phoneLayout, numberRow, digitsAbove) {
                     phoneLayout = it
                     KeyboardPrefs.phoneLayout = it
                 }
-                Text(
-                    "重新打开键盘后生效。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                ToggleRow("增加一排数字", numberRow) {
+                    numberRow = it
+                    KeyboardPrefs.phoneNumberRowEnabled = it
+                }
+                if (numberRow) {
+                    ToggleRow("数字置于最上面", digitsAbove) {
+                        digitsAbove = it
+                        KeyboardPrefs.phoneDigitsAboveCandidates = it
+                    }
+                }
             }
         }
         item {
@@ -291,12 +336,59 @@ private fun LookPage() {
                         KeyboardPrefs.centerCandidatesOnWideScreen = it
                     })
                 }
+                Text("候选编码", Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                SingleChoiceSegmentedButtonRow(Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp).fillMaxWidth()) {
+                    CandidateCodeStyle.entries.forEachIndexed { i, style ->
+                        SegmentedButton(
+                            selected = codeStyle == style,
+                            onClick = {
+                                codeStyle = style
+                                KeyboardPrefs.candidateCodeStyle = style
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(i, CandidateCodeStyle.entries.size)
+                        ) { Text(style.title) }
+                    }
+                }
+            }
+        }
+        item {
+            SettingsCard(title = "键面符号") {
                 Text(
-                    "大宽屏上候选不满一栏时居中显示。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    "符号大小：${KeyboardPrefs.secondarySymbolSizeTitle(symbolSize)}",
+                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
+                Slider(
+                    value = symbolSize.toFloat(),
+                    onValueChange = {
+                        symbolSize = it.toInt()
+                        KeyboardPrefs.secondarySymbolSizeLevel = symbolSize
+                    },
+                    valueRange = 0f..KeyboardPrefs.SECONDARY_SYMBOL_SIZE_MAX.toFloat(),
+                    steps = KeyboardPrefs.SECONDARY_SYMBOL_SIZE_MAX - 1,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                ToggleRow("颜色跟随主字", symbolFollow) {
+                    symbolFollow = it
+                    KeyboardPrefs.secondarySymbolFollowsTitleColor = it
+                }
+                if (!symbolFollow) {
+                    FlowRow(Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KeyboardPrefs.accentPresets.forEach { hex ->
+                            val on = symbolHex.equals(hex, true)
+                            Box(
+                                Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(KeyboardPrefs.hexToColor(hex)))
+                                    .border(if (on) 2.dp else 1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = if (on) 1f else 0.25f), CircleShape)
+                                    .clickable {
+                                        symbolHex = hex
+                                        KeyboardPrefs.secondarySymbolColorHex = hex
+                                    }
+                            )
+                        }
+                    }
+                }
             }
         }
         item {
@@ -332,13 +424,7 @@ private fun LookPage() {
                     valueRange = 0f..KeyboardPrefs.HAPTIC_MAX.toFloat(),
                     steps = KeyboardPrefs.HAPTIC_MAX - 1,
                     enabled = haptic,
-                    modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 4.dp)
-                )
-                Text(
-                    "按键音使用系统输入法自带音效，静音模式下不响。「系统」档接近系统输入法按键震感。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp)
                 )
             }
         }
@@ -356,7 +442,7 @@ private fun LookPage() {
                         Box(
                             Modifier.size(28.dp).clip(CircleShape)
                                 .background(Color(android.graphics.Color.parseColor("#$hex")))
-                                .border(if (selected) 2.dp else 0.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                                .border(if (selected) 2.dp else 1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = if (selected) 1f else 0.25f), CircleShape)
                                 .clickable {
                                     accent = hex
                                     KeyboardPrefs.accentColorHex = hex
@@ -409,12 +495,6 @@ private fun LookPage() {
                     steps = KeyboardPrefs.BOTTOM_PAD_MAX_DP - 1,
                     modifier = Modifier.padding(horizontal = 12.dp)
                 )
-                Text(
-                    "空格和全面屏手势条重叠时加大。改完后重新点开输入框生效。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 Text("键盘拉伸：${heightScale}%", Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 Slider(
                     value = heightScale.toFloat(),
@@ -425,12 +505,6 @@ private fun LookPage() {
                     valueRange = KeyboardPrefs.HEIGHT_SCALE_MIN.toFloat()..KeyboardPrefs.HEIGHT_SCALE_MAX.toFloat(),
                     steps = KeyboardPrefs.HEIGHT_SCALE_MAX - KeyboardPrefs.HEIGHT_SCALE_MIN - 1,
                     modifier = Modifier.padding(horizontal = 12.dp)
-                )
-                Text(
-                    "只拉高键区，候选栏高度不变。100% 为默认。",
-                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 TextButton(
                     onClick = {
@@ -444,15 +518,56 @@ private fun LookPage() {
                 ) { Text("复位") }
             }
         }
+        item {
+            TextButton(onClick = { confirmRestore = true }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text("恢复默认")
+            }
+        }
+    }
+    if (confirmRestore) {
+        AlertDialog(
+            onDismissRequest = { confirmRestore = false },
+            title = { Text("恢复外观触感？") },
+            text = { Text("布局、键面符号、触感和按键反馈都会回到默认。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    KeyboardPrefs.restoreLookAndFeelDefaults()
+                    phoneLayout = KeyboardPrefs.phoneLayout
+                    numberRow = false
+                    digitsAbove = false
+                    codeStyle = CandidateCodeStyle.Above
+                    symbolSize = KeyboardPrefs.SECONDARY_SYMBOL_SIZE_DEFAULT
+                    symbolFollow = true
+                    symbolHex = KeyboardPrefs.DEFAULT_SECONDARY_SYMBOL_HEX
+                    center = false
+                    sound = true
+                    haptic = true
+                    level = KeyboardPrefs.HAPTIC_DEFAULT
+                    accent = KeyboardPrefs.DEFAULT_ACCENT_HEX
+                    hdr = true
+                    hold = KeyboardPrefs.KEY_PRESS_HOLD_DEFAULT_MS
+                    del = KeyboardPrefs.DELETE_REPEAT_DEFAULT
+                    bottomPad = 0
+                    heightScale = KeyboardPrefs.HEIGHT_SCALE_DEFAULT
+                    confirmRestore = false
+                }) { Text("恢复默认") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRestore = false }) { Text("取消") } }
+        )
     }
 }
 
 @Composable
-private fun PhoneLayoutSchemePicker(layout: PhoneKeyboardLayout, onChange: (PhoneKeyboardLayout) -> Unit) {
+private fun PhoneLayoutSchemePicker(
+    layout: PhoneKeyboardLayout,
+    numberRow: Boolean,
+    digitsAbove: Boolean,
+    onChange: (PhoneKeyboardLayout) -> Unit
+) {
     Column(Modifier.padding(vertical = 4.dp)) {
-        PhoneLayoutOption(PhoneKeyboardLayout.System, "系统式", layout, onChange)
-        PhoneLayoutOption(PhoneKeyboardLayout.Physical, "实体", layout, onChange)
-        PhoneLayoutOption(PhoneKeyboardLayout.BlackberryQ10, "Q10", layout, onChange)
+        PhoneLayoutOption(PhoneKeyboardLayout.System, "系统式", layout, numberRow, digitsAbove, onChange)
+        PhoneLayoutOption(PhoneKeyboardLayout.Physical, "实体", layout, numberRow, digitsAbove, onChange)
+        PhoneLayoutOption(PhoneKeyboardLayout.BlackberryQ10, "Q10", layout, numberRow, digitsAbove, onChange)
     }
 }
 
@@ -461,9 +576,22 @@ private fun PhoneLayoutOption(
     option: PhoneKeyboardLayout,
     title: String,
     selected: PhoneKeyboardLayout,
+    numberRow: Boolean,
+    digitsAbove: Boolean,
     onChange: (PhoneKeyboardLayout) -> Unit
 ) {
     val on = selected == option
+    // 多一排数字、再把数字放到候选上面时，缩略图跟着加高
+    val diagramHeight = when {
+        numberRow && digitsAbove -> 102.dp
+        numberRow -> 86.dp
+        else -> 70.dp
+    }
+    val diagramAspect = when {
+        numberRow && digitsAbove -> 10f / 6.35f
+        numberRow -> 10f / 5.5f
+        else -> 10f / 4.4f
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -473,9 +601,11 @@ private fun PhoneLayoutOption(
     ) {
         PhoneLayoutDiagram(
             option,
+            numberRow,
+            digitsAbove,
             Modifier
-                .height(70.dp)
-                .aspectRatio(10f / 4.4f)
+                .height(diagramHeight)
+                .aspectRatio(diagramAspect)
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .then(
@@ -494,13 +624,22 @@ private fun PhoneLayoutOption(
 }
 
 @Composable
-private fun PhoneLayoutDiagram(layout: PhoneKeyboardLayout, modifier: Modifier) {
+private fun PhoneLayoutDiagram(
+    layout: PhoneKeyboardLayout,
+    numberRow: Boolean,
+    digitsAbove: Boolean,
+    modifier: Modifier
+) {
     val special = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
     val key = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
+    val band = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
     val labelColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
     Canvas(modifier) {
         val gap = 1.4f
-        val unit = minOf(size.width / 10f, (size.height - gap * 3) / 4f)
+        val rowCount = if (numberRow) 5f else 4f
+        val bandUnits = if (numberRow && digitsAbove) 0.85f else 0f
+        val gapCount = rowCount - 1f + if (bandUnits > 0f) 1f else 0f
+        val unit = minOf(size.width / 10f, (size.height - gap * gapCount) / (rowCount + bandUnits))
         val rowH = unit
         val titlePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             color = labelColor.toArgb()
@@ -526,35 +665,56 @@ private fun PhoneLayoutDiagram(layout: PhoneKeyboardLayout, modifier: Modifier) 
                 x += w * unit
             }
         }
+        // 数字行 10 键，和字母顶排对齐。点在 5 的上划，缩略图不单占一格
+        var y = 0f
+        if (numberRow) {
+            row(y, 0f, List(10) { 1f }, "1234567890".map { it.toString() }, emptySet())
+            y += rowH + gap
+            if (digitsAbove) {
+                val bandH = rowH * bandUnits
+                drawRoundRect(
+                    color = band,
+                    topLeft = Offset(0.6f, y),
+                    size = Size((size.width - 1.2f).coerceAtLeast(2f), bandH),
+                    cornerRadius = CornerRadius(3f, 3f)
+                )
+                titlePaint.textSize = 16f
+                drawIntoCanvas { c ->
+                    val cy = y + bandH / 2f - (titlePaint.descent() + titlePaint.ascent()) / 2f
+                    c.nativeCanvas.drawText("候选", size.width / 2f, cy, titlePaint)
+                }
+                y += bandH + gap
+            }
+        }
         val q = "QWERTYUIOP".map { it.toString() }
-        row(0f, 0f, List(10) { 1f }, q, emptySet())
+        row(y, 0f, List(10) { 1f }, q, emptySet())
         if (layout == PhoneKeyboardLayout.BlackberryQ10) {
             row(
-                rowH + gap, 0f, List(10) { 1f },
+                y + rowH + gap, 0f, List(10) { 1f },
                 "ASDFGHJKL".map { it.toString() } + "⌫", setOf(9)
             )
             row(
-                (rowH + gap) * 2, 0f, List(10) { 1f },
+                y + (rowH + gap) * 2, 0f, List(10) { 1f },
                 listOf("alt") + "ZXCVBNM".map { it.toString() } + listOf("$", "↵"),
                 setOf(0, 8, 9)
             )
             row(
-                (rowH + gap) * 3, 1f, listOf(1.2f, 1.2f, 3.2f, 1.2f, 1.2f),
+                y + (rowH + gap) * 3, 1f, listOf(1.2f, 1.2f, 3.2f, 1.2f, 1.2f),
                 listOf("⇧", "2", "", "sym", "中"), setOf(0, 1, 3, 4)
             )
         } else {
             val physical = layout == PhoneKeyboardLayout.Physical
             row(
-                rowH + gap, if (physical) 0.28f else 0.5f, List(9) { 1f },
+                y + rowH + gap, if (physical) 0.28f else 0.5f, List(9) { 1f },
                 "ASDFGHJKL".map { it.toString() }, emptySet()
             )
             val zWidths = if (physical) listOf(0.87f) + List(8) { 1f } + listOf(1.13f)
             else listOf(1.5f) + List(7) { 1f } + listOf(1.5f)
             val zLabels = if (physical) listOf("⇧") + "ZXCVBNM".map { it.toString() } + listOf("2", "⌫")
             else listOf("⇧") + "ZXCVBNM".map { it.toString() } + "⌫"
-            row((rowH + gap) * 2, 0f, zWidths, zLabels, if (physical) setOf(0, 8, 9) else setOf(0, 8))
+            row(y + (rowH + gap) * 2, 0f, zWidths, zLabels, if (physical) setOf(0, 8, 9) else setOf(0, 8))
             row(
-                (rowH + gap) * 3, 0f, listOf(1.4f, 1.1f, 5.2f, 2.1f),
+                y + (rowH + gap) * 3, 0f, listOf(1.4f, 1.1f, 5.2f, 2.1f),
                 listOf("123", "中", "", "⏎"), setOf(0, 1, 3)
             )
         }
@@ -653,7 +813,7 @@ private fun PunctRow(item: PunctuationPrefs.Item) {
                         mode = m
                         PunctuationPrefs.setMode(m, item.key)
                     },
-                    shape = SegmentedButtonDefaults.itemShape(i, 2)
+                    shape = SegmentedButtonDefaults.itemShape(i, PunctuationPrefs.Mode.entries.size)
                 ) { Text(m.title) }
             }
         }

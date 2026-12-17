@@ -3,6 +3,8 @@ package cn.kylebing.meifeng.wubi.data
 import java.io.File
 import java.util.ArrayDeque
 import java.util.PriorityQueue
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /**
  * 码表备注和调权用的 YAML 索引。打字和部署走 librime，不从这里出候选。
@@ -21,13 +23,18 @@ class DictIndex private constructor() {
     )
 
     private val lock = Any()
+    private val preloadStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var loaded = false
     private val byPrefix = HashMap<String, MutableList<Entry>>(65536)
     private val pinyinByPrefix = HashMap<String, MutableList<Entry>>(65536)
     private var userEntries = emptyList<Entry>()
     // 主码表 sort:；导入表各自的 sort 不单独生效，和 librime 编进同一张表一样
     private var tableSortByWeight = true
+    private var pinyinSortByWeight = true
     private var tableImports = emptyList<File>()
+    // 前缀表先不排序，第一次查到这个编码再排，避免启动时把 8 万个列表都排一遍
+    private val wubiSorted = HashSet<String>()
+    private val pinyinSorted = HashSet<String>()
 
     fun ensureLoaded() {
         // 排序算法升级后强制重建索引，避免常驻 IME 进程继续用旧词序
@@ -38,6 +45,22 @@ class DictIndex private constructor() {
             loaded = true
             AppPaths.prefs.edit().putInt(SORT_VERSION_KEY, SORT_VERSION).commit()
         }
+    }
+
+    // 备注索引和 librime 装码表同时进行，打字线程不再等它
+    fun preload() {
+        if (loaded && AppPaths.prefs.getInt(SORT_VERSION_KEY, 0) == SORT_VERSION) return
+        if (!preloadStarted.compareAndSet(false, true)) return
+        Thread({
+            ensureLoaded()
+            WubiEngine.shared.post { WubiEngine.shared.notifyDictionaryReady() }
+        }, "dict-index").start()
+    }
+
+    // 索引还在建时返回 null，调用方先显示没有备注的候选
+    fun notesIfLoaded(texts: List<String>, preedit: String): List<String>? {
+        if (!loaded || AppPaths.prefs.getInt(SORT_VERSION_KEY, 0) != SORT_VERSION) return null
+        return displayNotes(texts, preedit)
     }
 
     fun reload() {
@@ -64,6 +87,8 @@ class DictIndex private constructor() {
                 entries.forEach { put(byPrefix, it) }
             }
             sortAll(byPrefix, tableSortByWeight)
+            wubiSorted.clear()
+            wubiSorted.addAll(byPrefix.keys)
         }
     }
 
@@ -80,25 +105,38 @@ class DictIndex private constructor() {
         if (key.isEmpty()) return emptyList()
         if (key.startsWith("z") && key.length > 1) {
             val py = key.drop(1)
-            return synchronized(lock) { pinyinByPrefix[py]?.take(limit) ?: emptyList() }
+            return synchronized(lock) { sorted(pinyinByPrefix, pinyinSorted, py, pinyinSortByWeight)?.take(limit) ?: emptyList() }
         }
-        return synchronized(lock) { byPrefix[key]?.take(limit) ?: emptyList() }
+        return synchronized(lock) { sorted(byPrefix, wubiSorted, key, tableSortByWeight)?.take(limit) ?: emptyList() }
     }
 
     fun exact(code: String): List<Entry> {
         ensureLoaded()
         val key = code.lowercase()
         return synchronized(lock) {
-            (byPrefix[key] ?: emptyList()).filter { it.code == key }
+            (sorted(byPrefix, wubiSorted, key, tableSortByWeight) ?: emptyList()).filter { it.code == key }
         }
     }
 
     fun preferredHit(text: String, preedit: String): DictHit? {
         ensureLoaded()
         val code = preedit.lowercase().filter { it.isLetter() }
-        val list = synchronized(lock) { byPrefix[code] ?: byPrefix[code.take(4)] ?: emptyList() }
-        val hit = list.firstOrNull { it.text == text }
-            ?: list.firstOrNull { it.text == text && it.code.startsWith(code) }
+        val hit = synchronized(lock) {
+            val key = if (byPrefix.containsKey(code)) code else code.take(4)
+            val list = byPrefix[key] ?: return@synchronized null
+            if (!tableSortByWeight) {
+                sorted(byPrefix, wubiSorted, key, false)?.firstOrNull { it.text == text }
+            } else {
+                // 权重序可以直接比，不必先把这个前缀下的词全部排完
+                var best: Entry? = null
+                for (entry in list) {
+                    if (entry.text != text) continue
+                    val current = best
+                    if (current == null || ranksBefore(entry, current)) best = entry
+                }
+                best
+            }
+        }
         return hit?.let {
             DictHit(it.text, it.code, it.weight, it.note, it.fileName, it.lineIndex)
         }
@@ -125,6 +163,18 @@ class DictIndex private constructor() {
         return texts.map { text -> preferredHit(text, preedit)?.note ?: "" }
     }
 
+    private data class DictSlice(val file: File, val source: Int, val band: Int)
+
+    private class BodyLines(val lines: List<String>, val from: Int)
+
+    private data class ParsePart(
+        val sliceIndex: Int,
+        val source: Int,
+        val band: Int,
+        val from: Int,
+        val entries: List<Entry>
+    )
+
     private fun loadAllLocked() {
         byPrefix.clear()
         pinyinByPrefix.clear()
@@ -133,54 +183,210 @@ class DictIndex private constructor() {
         tableSortByWeight = readSortByWeight(main)
         tableImports = importTableFiles(main)
         userEntries = emptyList()
+        val slices = ArrayList<DictSlice>()
         tableImports.forEachIndexed { band, file ->
-            if (!file.exists()) return@forEachIndexed
-            val source = dictSource(file)
-            val entries = loadFile(file, source, band)
-            if (source == 3) userEntries = userEntries + entries
-            entries.forEach { put(byPrefix, it) }
+            if (file.exists()) slices.add(DictSlice(file, dictSource(file), band))
         }
-        if (main.exists()) {
-            loadFile(main, 1, tableImports.size).forEach { put(byPrefix, it) }
-        }
-        sortAll(byPrefix, tableSortByWeight)
+        if (main.exists()) slices.add(DictSlice(main, 1, tableImports.size))
         val py = File(AppPaths.userDir, "pinyin_simp.dict.yaml")
-        if (py.exists()) {
-            loadFile(py, 0, 0).forEach { put(pinyinByPrefix, it) }
-            sortAll(pinyinByPrefix, readSortByWeight(py))
+        val pySort = if (py.exists()) readSortByWeight(py) else true
+        // 这台机器 8 个核。按文件读、再按编码首字母分片，避免索引只跑在一个核上
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        val pool = Executors.newFixedThreadPool(cores) { runnable ->
+            Thread(runnable, "dict-index-worker").apply { isDaemon = true }
+        }
+        try {
+            val wubiParts = slices.map { slice ->
+                slice to readBody(slice.file)
+            }
+            val pinyinLines = if (py.exists()) readBody(py) else null
+            // 每个文件再切成多段，8 个核一起解析，而不是一个文件占一个核
+            val parseJobs = ArrayList<Callable<ParsePart>>()
+            wubiParts.forEachIndexed { sliceIndex, (slice, body) ->
+                chunkRanges(body.from, body.lines.size, cores).forEach { (from, to) ->
+                    parseJobs.add(Callable {
+                        ParsePart(sliceIndex, slice.source, slice.band, from, parseBody(body, from, to, slice.source, slice.file.name))
+                    })
+                }
+            }
+            val pinyinBase = wubiParts.size
+            if (pinyinLines != null) {
+                chunkRanges(pinyinLines.from, pinyinLines.lines.size, cores).forEach { (from, to) ->
+                    parseJobs.add(Callable {
+                        ParsePart(pinyinBase, 0, 0, from, parseBody(pinyinLines, from, to, 0, py.name))
+                    })
+                }
+            }
+            val parsed = pool.invokeAll(parseJobs)
+            val wubiBuckets = Array(wubiParts.size) { ArrayList<ParsePart>() }
+            val pinyinBuckets = ArrayList<ParsePart>()
+            for (future in parsed) {
+                val part = future.get()
+                if (part.sliceIndex == pinyinBase) pinyinBuckets.add(part) else wubiBuckets[part.sliceIndex].add(part)
+            }
+            val wubiEntries = ArrayList<Entry>()
+            val user = ArrayList<Entry>()
+            wubiBuckets.forEachIndexed { index, parts ->
+                val slice = wubiParts[index].first
+                val entries = stitch(parts, slice.band)
+                if (slice.source == 3) user.addAll(entries)
+                wubiEntries.addAll(entries)
+            }
+            userEntries = user
+            val pinyinEntries = stitch(pinyinBuckets, 0)
+            pinyinSortByWeight = pySort
+            wubiSorted.clear()
+            pinyinSorted.clear()
+            // 先按首字母并行放进前缀表。整表排序留到真正查这个前缀时再做
+            val jobs = ArrayList<Callable<Pair<Boolean, HashMap<String, MutableList<Entry>>>>>(54)
+            shardEntries(wubiEntries).forEach { group ->
+                jobs.add(Callable { true to buildShard(group) })
+            }
+            shardEntries(pinyinEntries).forEach { group ->
+                jobs.add(Callable { false to buildShard(group) })
+            }
+            val built = pool.invokeAll(jobs)
+            for (future in built) {
+                val (wubi, map) = future.get()
+                if (wubi) byPrefix.putAll(map) else pinyinByPrefix.putAll(map)
+            }
+        } finally {
+            pool.shutdown()
         }
         if (!AppPaths.charMapFile.exists()) {
             runCatching { WubiDictEncoder.rebuildCharMap() }
         }
     }
 
+    // 同一首字母的前缀互不相交，分片结果和单线程逐条放入一致
+    private fun shardEntries(entries: List<Entry>): Array<ArrayList<Entry>> {
+        val shards = Array(27) { ArrayList<Entry>() }
+        for (entry in entries) {
+            val code = entry.code
+            if (code.isEmpty() || code.length > 16) continue
+            val slot = if (code[0] in 'a'..'z') code[0] - 'a' else 26
+            shards[slot].add(entry)
+        }
+        return shards
+    }
+
+    private fun buildShard(group: List<Entry>): HashMap<String, MutableList<Entry>> {
+        val map = HashMap<String, MutableList<Entry>>(group.size.coerceAtLeast(16))
+        for (entry in group) put(map, entry)
+        // 同一词条只留先收集到的那条；排序留到查询时
+        for (list in map.values) {
+            if (list.size >= 2) dedupeFirst(list)
+        }
+        return map
+    }
+
+    // 查词序时才排这一条前缀
+    private fun sorted(
+        map: HashMap<String, MutableList<Entry>>,
+        ready: HashSet<String>,
+        key: String,
+        byWeight: Boolean
+    ): MutableList<Entry>? {
+        val list = map[key] ?: return null
+        if (ready.add(key) && list.size >= 2) {
+            dedupeFirst(list)
+            if (list.size >= 2) {
+                if (byWeight) {
+                    list.sortWith(
+                        compareBy<Entry> { it.code.length }
+                            .thenByDescending { rankWeight(it.weight) }
+                            .thenBy { it.ordinal }
+                    )
+                } else {
+                    sortOriginal(list)
+                }
+            }
+        }
+        return list
+    }
+
+    private fun ranksBefore(a: Entry, b: Entry): Boolean {
+        if (a.code.length != b.code.length) return a.code.length < b.code.length
+        val weightA = rankWeight(a.weight)
+        val weightB = rankWeight(b.weight)
+        if (weightA != weightB) return weightA > weightB
+        return a.ordinal < b.ordinal
+    }
+
     private fun loadFile(file: File, source: Int, band: Int): List<Entry> {
         if (!file.exists()) return emptyList()
-        val out = ArrayList<Entry>(if (source == 1) 90000 else 256)
-        var inBody = false
-        file.bufferedReader().useLines { seq ->
-            seq.forEachIndexed { index, raw ->
-                val trimmed = raw.trim()
-                if (trimmed == "...") { inBody = true; return@forEachIndexed }
-                if (!inBody && trimmed.startsWith("---")) return@forEachIndexed
-                if (!inBody && raw.contains('\t') && !trimmed.startsWith("#") && !trimmed.startsWith("name:")) {
-                    inBody = true
-                }
-                if (!inBody) return@forEachIndexed
-                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("##")) return@forEachIndexed
-                val entry = UserDictWriter.parseEntryLine(raw) ?: return@forEachIndexed
-                out.add(
-                    Entry(
-                        text = entry.text,
-                        code = entry.code.lowercase(),
-                        weight = entry.weight ?: 0,
-                        note = entry.note,
-                        source = source,
-                        fileName = file.name,
-                        lineIndex = index,
-                        ordinal = band.toLong() * ORDINAL_BAND + out.size
-                    )
+        val body = readBody(file)
+        val entries = parseBody(body, body.from, body.lines.size, source, file.name)
+        return stitch(listOf(ParsePart(0, source, band, body.from, entries)), band)
+    }
+
+    // 正文起点：`...` 的下一行，或第一行带制表符的词条
+    private fun readBody(file: File): BodyLines {
+        val lines = file.readLines()
+        var from = lines.size
+        for (i in lines.indices) {
+            val raw = lines[i]
+            val trimmed = raw.trim()
+            if (trimmed == "...") {
+                from = i + 1
+                break
+            }
+            if (trimmed.startsWith("---")) continue
+            if (raw.contains('\t') && !trimmed.startsWith("#") && !trimmed.startsWith("name:")) {
+                from = i
+                break
+            }
+        }
+        return BodyLines(lines, from)
+    }
+
+    // 把 [from, size) 切成不超过 cores 段
+    private fun chunkRanges(from: Int, size: Int, cores: Int): List<Pair<Int, Int>> {
+        if (from >= size) return emptyList()
+        val pieces = cores.coerceAtLeast(1)
+        val span = (size - from + pieces - 1) / pieces
+        val out = ArrayList<Pair<Int, Int>>(pieces)
+        var pos = from
+        while (pos < size) {
+            val end = minOf(pos + span, size)
+            out.add(pos to end)
+            pos = end
+        }
+        return out
+    }
+
+    private fun parseBody(body: BodyLines, from: Int, to: Int, source: Int, fileName: String): List<Entry> {
+        val out = ArrayList<Entry>()
+        for (index in from until to) {
+            val raw = body.lines[index]
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val entry = UserDictWriter.parseEntryLine(raw) ?: continue
+            out.add(
+                Entry(
+                    text = entry.text,
+                    code = entry.code.lowercase(),
+                    weight = entry.weight ?: 0,
+                    note = entry.note,
+                    source = source,
+                    fileName = fileName,
+                    lineIndex = index,
+                    ordinal = 0
                 )
+            )
+        }
+        return out
+    }
+
+    // 按文件里的先后拼回去，ordinal 仍是收集顺序
+    private fun stitch(parts: List<ParsePart>, band: Int): ArrayList<Entry> {
+        val out = ArrayList<Entry>()
+        var n = 0L
+        val base = band.toLong() * ORDINAL_BAND
+        for (part in parts.sortedBy { it.from }) {
+            for (entry in part.entries) {
+                out.add(entry.copy(ordinal = base + n))
+                n++
             }
         }
         return out

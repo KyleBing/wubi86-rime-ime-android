@@ -24,8 +24,17 @@ data class KeyboardTheme(
     val popupFill: Int
 ) {
     companion object {
-        // 品牌默认红 #F95353（选字造词已选底等，不跟可配置强调色）
-        val accentRed: Int = Color.parseColor("#${KeyboardPrefs.DEFAULT_ACCENT_HEX}")
+        // 品牌红 #F95353（选字、造词描边）。不跟可配置的按键箭头色
+        val accentRed: Int = Color.parseColor("#F95353")
+
+        // 浅底用黑字，深底用白字，白箭头色时字还看得见
+        fun contrastingTitle(fill: Int): Int {
+            val r = Color.red(fill) / 255f
+            val g = Color.green(fill) / 255f
+            val b = Color.blue(fill) / 255f
+            val luminance = 0.299f * r + 0.587f * g + 0.114f * b
+            return if (luminance > 0.62f) Color.BLACK else Color.WHITE
+        }
 
         fun current(context: Context): KeyboardTheme {
             val night = (context.resources.configuration.uiMode and

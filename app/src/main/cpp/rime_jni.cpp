@@ -265,6 +265,10 @@ Java_cn_kylebing_meifeng_wubi_engine_RimeNative_start(
     }
     g_started = true;
     g_api->select_schema(g_session, "wubi86_jidian");
+    // 码表要到第一次按键才装进内存。先走一遍 q 再清掉，用户真正打字时不用再等。
+    g_api->process_key(g_session, 'q', 0);
+    (void)all_candidates();
+    if (g_api->clear_composition) g_api->clear_composition(g_session);
     return nullptr;
 }
 

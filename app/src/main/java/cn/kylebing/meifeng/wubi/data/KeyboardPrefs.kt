@@ -4,18 +4,22 @@ import android.graphics.Color
 
 /** 键盘偏好，与 iOS KeyboardPrefs 同一套键名和默认值 */
 object KeyboardPrefs {
+    // 按键箭头色。安卓默认仍用原来的主题红
     const val DEFAULT_ACCENT_HEX = "F95353"
-    /** 震动力度最大档：0 极轻 / 1 系统 / 2 轻 / 3 中 / 4 重 / 5 极重 */
+    /** 震动力度：0 极轻 / 1 系统 / 2 轻 / 3 中 / 4 重 / 5 极重。默认轻 */
     const val HAPTIC_MAX = 5
+    const val HAPTIC_DEFAULT = 2
     private const val HAPTIC_SCHEMA_KEY = "keyboard.haptic.intensity.schema"
     private const val HAPTIC_SCHEMA_CURRENT = 2
     const val KEY_PRESS_HOLD_MAX_MS = 400
-    const val KEY_PRESS_HOLD_DEFAULT_MS = 80
+    // 抬手后按下态保留 40ms
+    const val KEY_PRESS_HOLD_DEFAULT_MS = 40
     const val DELETE_REPEAT_MAX = 4
-    const val DELETE_REPEAT_DEFAULT = 3
+    // 极快，约 40ms 一拍
+    const val DELETE_REPEAT_DEFAULT = 4
 
     val accentPresets = listOf(
-        "F95353", "FF3B30", "FF9500", "FFCC00", "34C759",
+        "F95353", "FFFFFF", "FF3B30", "FF9500", "FFCC00", "34C759",
         "00C7BE", "007AFF", "5856D6", "AF52DE", "FF2D55"
     )
 
@@ -34,10 +38,9 @@ object KeyboardPrefs {
         get() {
             migrateHapticSchemaIfNeeded()
             if (p.contains("keyboard.haptic.intensity.level")) {
-                return p.getInt("keyboard.haptic.intensity.level", 1).coerceIn(0, HAPTIC_MAX)
+                return p.getInt("keyboard.haptic.intensity.level", HAPTIC_DEFAULT).coerceIn(0, HAPTIC_MAX)
             }
-            // 默认「系统」
-            return 1
+            return HAPTIC_DEFAULT
         }
         set(v) {
             p.edit()
@@ -149,8 +152,9 @@ object KeyboardPrefs {
         else -> "默认"
     }
 
+    // 按下 HDR 高亮。默认开，只有 HDR 屏才看得出差别
     var hdrKeyPressEnabled: Boolean
-        get() = p.getBoolean("keyboard.keyPress.hdr", false)
+        get() = p.getBoolean("keyboard.keyPress.hdr", true)
         set(v) { p.edit().putBoolean("keyboard.keyPress.hdr", v).apply() }
 
     // 底部垫高（dp）：躲开全面屏手势条，空格不再叠在小白条上
@@ -189,6 +193,95 @@ object KeyboardPrefs {
         if (s.length != 6 || !s.all { it in '0'..'9' || it in 'A'..'F' }) return null
         return s
     }
+
+    // 顶部多一排数字。默认关
+    var phoneNumberRowEnabled: Boolean
+        get() = p.getBoolean("keyboard.phone.numberRow", false)
+        set(v) { p.edit().putBoolean("keyboard.phone.numberRow", v).apply() }
+
+    // 多出来的那排放到候选栏上面。默认关，字母键仍贴着候选
+    var phoneDigitsAboveCandidates: Boolean
+        get() = p.getBoolean("keyboard.phone.digitsAboveCandidates", false)
+        set(v) { p.edit().putBoolean("keyboard.phone.digitsAboveCandidates", v).apply() }
+
+    var candidateCodeStyle: CandidateCodeStyle
+        get() = CandidateCodeStyle.entries.firstOrNull {
+            it.raw == p.getString("keyboard.candidate.codeStyle", null)
+        } ?: CandidateCodeStyle.Above
+        set(v) { p.edit().putString("keyboard.candidate.codeStyle", v.raw).apply() }
+
+    const val SECONDARY_SYMBOL_SIZE_MAX = 6
+    const val SECONDARY_SYMBOL_SIZE_DEFAULT = 3
+    private val secondarySymbolScales = floatArrayOf(0.7f, 0.85f, 1.0f, 1.2f, 1.45f, 1.7f, 2.0f)
+
+    var secondarySymbolSizeLevel: Int
+        get() = if (!p.contains("keyboard.secondarySymbol.sizeLevel")) SECONDARY_SYMBOL_SIZE_DEFAULT
+        else p.getInt("keyboard.secondarySymbol.sizeLevel", SECONDARY_SYMBOL_SIZE_DEFAULT)
+            .coerceIn(0, SECONDARY_SYMBOL_SIZE_MAX)
+        set(v) {
+            p.edit().putInt("keyboard.secondarySymbol.sizeLevel", v.coerceIn(0, SECONDARY_SYMBOL_SIZE_MAX)).apply()
+        }
+
+    fun secondarySymbolSizeScale(level: Int = secondarySymbolSizeLevel): Float =
+        secondarySymbolScales[level.coerceIn(0, SECONDARY_SYMBOL_SIZE_MAX)]
+
+    fun secondarySymbolSizeTitle(level: Int = secondarySymbolSizeLevel): String = when (level.coerceIn(0, SECONDARY_SYMBOL_SIZE_MAX)) {
+        0 -> "最小"
+        1 -> "偏小"
+        2 -> "中"
+        3 -> "偏大"
+        4 -> "大"
+        5 -> "很大"
+        else -> "最大"
+    }
+
+    // 次要符号跟随主字色。默认开
+    var secondarySymbolFollowsTitleColor: Boolean
+        get() = if (!p.contains("keyboard.secondarySymbol.followTitle")) true
+        else p.getBoolean("keyboard.secondarySymbol.followTitle", true)
+        set(v) { p.edit().putBoolean("keyboard.secondarySymbol.followTitle", v).apply() }
+
+    const val DEFAULT_SECONDARY_SYMBOL_HEX = "8E8E93"
+
+    var secondarySymbolColorHex: String
+        get() = normalizeHex(p.getString("keyboard.secondarySymbol.colorHex", DEFAULT_SECONDARY_SYMBOL_HEX))
+            ?: DEFAULT_SECONDARY_SYMBOL_HEX
+        set(v) {
+            p.edit().putString(
+                "keyboard.secondarySymbol.colorHex",
+                normalizeHex(v) ?: DEFAULT_SECONDARY_SYMBOL_HEX
+            ).apply()
+        }
+
+    val secondarySymbolColor: Int get() = hexToColor(secondarySymbolColorHex)
+
+    // 外观触感页回到出厂默认
+    fun restoreLookAndFeelDefaults() {
+        val edit = p.edit()
+        edit.putString("keyboard.phone.layout", PhoneKeyboardLayout.System.raw)
+        edit.putBoolean("keyboard.phone.numberRow", false)
+        edit.putBoolean("keyboard.phone.digitsAboveCandidates", false)
+        edit.putBoolean("keyboard.candidate.centerOnPad", false)
+        edit.putString("keyboard.candidate.codeStyle", CandidateCodeStyle.Above.raw)
+        edit.putInt("keyboard.secondarySymbol.sizeLevel", SECONDARY_SYMBOL_SIZE_DEFAULT)
+        edit.putBoolean("keyboard.secondarySymbol.followTitle", true)
+        edit.putString("keyboard.secondarySymbol.colorHex", DEFAULT_SECONDARY_SYMBOL_HEX)
+        edit.putBoolean("keyboard.sound.enabled", true)
+        edit.putBoolean("keyboard.haptic.enabled", true)
+        edit.putInt("keyboard.haptic.intensity.level", HAPTIC_DEFAULT)
+        edit.putString("keyboard.accent.hex", DEFAULT_ACCENT_HEX)
+        edit.putBoolean("keyboard.keyPress.hdr", true)
+        edit.putInt("keyboard.keyPress.holdMillis", KEY_PRESS_HOLD_DEFAULT_MS)
+        edit.putInt("keyboard.delete.repeatLevel", DELETE_REPEAT_DEFAULT)
+        edit.putInt("keyboard.android.bottomPadDp", 0)
+        edit.putInt("keyboard.android.heightScalePercent", HEIGHT_SCALE_DEFAULT)
+        edit.apply()
+    }
+}
+
+enum class CandidateCodeStyle(val raw: String, val title: String) {
+    Above("above", "小字在上"),
+    Leading("leading", "左侧同大")
 }
 
 enum class PhoneKeyboardLayout(val raw: String) {

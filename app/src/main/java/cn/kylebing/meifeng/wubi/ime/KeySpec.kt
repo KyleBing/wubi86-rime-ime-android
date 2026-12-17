@@ -6,7 +6,11 @@ enum class KeyAction {
     ToggleLanguage, NextInput, Dismiss, Tab, SelectCandidate, Noop
 }
 
-enum class KeyboardPage { Letters, Numbers, Symbols }
+enum class KeyboardPage {
+    Letters, Numbers, Symbols,
+    // 拨号盘：长按或上划 123 进入，数字直接上屏
+    Numpad
+}
 
 enum class KeyFill { Standard, Primary, Disabled }
 
