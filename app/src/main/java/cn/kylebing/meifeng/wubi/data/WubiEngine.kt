@@ -71,6 +71,8 @@ class WubiEngine private constructor() {
     }
 
     fun redeploy(): Boolean {
+        DictIndex.shared.invalidate()
+        WubiDictEncoder.clearCache()
         if (!isReady) {
             start(forceFullCheck = true)
             return isReady
@@ -294,6 +296,7 @@ class WubiEngine private constructor() {
     }
 
     private fun commentsFor(preedit: String, rime: List<EngineCandidate>): List<String> {
+        if (rime.isEmpty()) return emptyList()
         if (!KeyboardPrefs.showCommentInPanel || DateTimeCandidates.candidates(preedit) != null) {
             return List(rime.size) { "" }
         }

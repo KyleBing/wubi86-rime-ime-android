@@ -12,8 +12,8 @@ namespace {
 std::mutex g_mu;
 RimeApi *g_api = nullptr;
 RimeSessionId g_session = 0;
-RimeSessionId g_lookup = 0;
 bool g_started = false;
+bool g_did_setup = false;
 std::string g_shared;
 std::string g_user;
 std::string g_log;
@@ -23,6 +23,7 @@ jclass g_snap_class = nullptr;
 jmethodID g_snap_ctor = nullptr;
 jclass g_cand_class = nullptr;
 jmethodID g_cand_ctor = nullptr;
+jclass g_string_class = nullptr;
 
 void mkdirs(const std::string &path) {
     if (path.empty()) return;
@@ -56,12 +57,14 @@ jstring c_to_jstring(JNIEnv *env, const char *value) {
 }
 
 void cache_classes(JNIEnv *env) {
-    if (g_snap_ctor) return;
+    if (g_snap_ctor && g_string_class) return;
     jclass snap = env->FindClass("cn/kylebing/meifeng/wubi/engine/RimeSnapshot");
     jclass cand = env->FindClass("cn/kylebing/meifeng/wubi/engine/RimeCandidate");
-    if (!snap || !cand) return;
+    jclass str = env->FindClass("java/lang/String");
+    if (!snap || !cand || !str) return;
     g_snap_class = reinterpret_cast<jclass>(env->NewGlobalRef(snap));
     g_cand_class = reinterpret_cast<jclass>(env->NewGlobalRef(cand));
+    g_string_class = reinterpret_cast<jclass>(env->NewGlobalRef(str));
     g_snap_ctor = env->GetMethodID(
             g_snap_class,
             "<init>",
@@ -70,6 +73,19 @@ void cache_classes(JNIEnv *env) {
             g_cand_class, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V");
     env->DeleteLocalRef(snap);
     env->DeleteLocalRef(cand);
+    env->DeleteLocalRef(str);
+}
+
+void fill_traits(RimeTraits &traits) {
+    traits.shared_data_dir = g_shared.c_str();
+    traits.user_data_dir = g_user.c_str();
+    traits.distribution_name = "玫枫五笔";
+    traits.distribution_code_name = "MeifengWubi";
+    traits.distribution_version = g_version.c_str();
+    traits.app_name = "rime.meifeng";
+    traits.min_log_level = 2;
+    traits.log_dir = g_log.c_str();
+    traits.modules = nullptr;
 }
 
 struct Snap {
@@ -80,19 +96,6 @@ struct Snap {
     bool composing = false;
     bool ascii = false;
 };
-
-void destroy_lookup() {
-    if (g_lookup && g_api) g_api->destroy_session(g_lookup);
-    g_lookup = 0;
-}
-
-RimeSessionId ensure_lookup() {
-    if (g_lookup) return g_lookup;
-    if (!g_started || !g_api) return 0;
-    g_lookup = g_api->create_session();
-    if (g_lookup) g_api->select_schema(g_lookup, "wubi86_jidian");
-    return g_lookup;
-}
 
 void append_commit(RimeSessionId sid, std::vector<std::string> &texts) {
     RIME_STRUCT(RimeCommit, commit);
@@ -145,11 +148,11 @@ Snap take_context(bool take_commit) {
 
 jobject snap_to_java(JNIEnv *env, const Snap &snap) {
     cache_classes(env);
-    if (!g_snap_ctor) return nullptr;
+    if (!g_snap_ctor || !g_string_class) return nullptr;
     jobjectArray texts = env->NewObjectArray(
-            static_cast<jsize>(snap.texts.size()), env->FindClass("java/lang/String"), nullptr);
+            static_cast<jsize>(snap.texts.size()), g_string_class, nullptr);
     jobjectArray comments = env->NewObjectArray(
-            static_cast<jsize>(snap.comments.size()), env->FindClass("java/lang/String"), nullptr);
+            static_cast<jsize>(snap.comments.size()), g_string_class, nullptr);
     for (size_t i = 0; i < snap.texts.size(); ++i) {
         jstring text = std_to_jstring(env, snap.texts[i]);
         env->SetObjectArrayElement(texts, static_cast<jsize>(i), text);
@@ -200,7 +203,6 @@ std::vector<std::pair<std::string, std::string>> all_candidates() {
 }
 
 bool recreate_session() {
-    destroy_lookup();
     if (g_session && g_api) {
         g_api->destroy_session(g_session);
         g_session = 0;
@@ -236,17 +238,12 @@ Java_cn_kylebing_meifeng_wubi_engine_RimeNative_start(
     bool do_full = force_full == JNI_TRUE || !file_exists(table);
 
     RIME_STRUCT(RimeTraits, traits);
-    traits.shared_data_dir = g_shared.c_str();
-    traits.user_data_dir = g_user.c_str();
-    traits.distribution_name = "玫枫五笔";
-    traits.distribution_code_name = "MeifengWubi";
-    traits.distribution_version = g_version.c_str();
-    traits.app_name = "rime.meifeng";
-    traits.min_log_level = 2;
-    traits.log_dir = g_log.c_str();
-    traits.modules = nullptr;
+    fill_traits(traits);
 
-    g_api->setup(&traits);
+    if (!g_did_setup) {
+        g_api->setup(&traits);
+        g_did_setup = true;
+    }
     g_api->initialize(&traits);
 
     if (g_api->start_maintenance) {
@@ -276,11 +273,11 @@ extern "C" JNIEXPORT void JNICALL
 Java_cn_kylebing_meifeng_wubi_engine_RimeNative_shutdown(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_api || !g_started) return;
-    destroy_lookup();
     if (g_session) {
         g_api->destroy_session(g_session);
         g_session = 0;
     }
+    if (g_api->cleanup_all_sessions) g_api->cleanup_all_sessions();
     g_api->finalize();
     g_started = false;
 }
@@ -378,9 +375,10 @@ Java_cn_kylebing_meifeng_wubi_engine_RimeNative_lookupTexts(JNIEnv *env, jobject
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
     if (g_started && g_api && !lower.empty()) {
-        RimeSessionId sid = ensure_lookup();
+        // 用完即销毁，避免长期持有一整套额外的 Rime 引擎实例
+        RimeSessionId sid = g_api->create_session();
         if (sid) {
-            g_api->clear_composition(sid);
+            g_api->select_schema(sid, "wubi86_jidian");
             size_t limit = lower.size() < 4 ? lower.size() : 4;
             for (size_t i = 0; i < limit; ++i) {
                 char ch = lower[i];
@@ -408,7 +406,7 @@ Java_cn_kylebing_meifeng_wubi_engine_RimeNative_lookupTexts(JNIEnv *env, jobject
                     g_api->candidate_list_end(&it);
                 }
             }
-            g_api->clear_composition(sid);
+            g_api->destroy_session(sid);
         }
     }
     jclass string_class = env->FindClass("java/lang/String");
@@ -425,13 +423,31 @@ Java_cn_kylebing_meifeng_wubi_engine_RimeNative_lookupTexts(JNIEnv *env, jobject
 extern "C" JNIEXPORT jboolean JNICALL
 Java_cn_kylebing_meifeng_wubi_engine_RimeNative_deploy(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (!g_api || !g_started) return JNI_FALSE;
+    if (!g_api || !g_started || g_shared.empty() || g_user.empty()) return JNI_FALSE;
+
+    // 先销毁旧会话并 finalize，释放旧词库映射与内部缓存后再重编，降低峰值内存
+    if (g_session) {
+        g_api->destroy_session(g_session);
+        g_session = 0;
+    }
+    if (g_api->cleanup_all_sessions) g_api->cleanup_all_sessions();
+    g_api->finalize();
+    g_started = false;
+
+    RIME_STRUCT(RimeTraits, traits);
+    fill_traits(traits);
+    g_api->initialize(&traits);
+
     Bool ok = False;
     if (g_api->start_maintenance) {
         ok = g_api->start_maintenance(True);
         if (ok && g_api->join_maintenance_thread) g_api->join_maintenance_thread();
     }
     if (!ok && g_api->deploy) ok = g_api->deploy();
-    if (!recreate_session()) return JNI_FALSE;
+    if (!recreate_session()) {
+        g_api->finalize();
+        return JNI_FALSE;
+    }
+    g_started = true;
     return JNI_TRUE;
 }

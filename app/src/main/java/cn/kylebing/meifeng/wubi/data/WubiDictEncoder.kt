@@ -10,7 +10,7 @@ object WubiDictEncoder {
         get() = AppPaths.prefs.getString(MAIN_DICT_KEY, DEFAULT_MAIN) ?: DEFAULT_MAIN
         set(v) { AppPaths.prefs.edit().putString(MAIN_DICT_KEY, v).apply() }
 
-    private var cachedMap: Map<String, String>? = null
+    @Volatile private var cachedMap: Map<String, String>? = null
 
     fun isChineseHanzi(ch: Char): Boolean {
         val v = ch.code

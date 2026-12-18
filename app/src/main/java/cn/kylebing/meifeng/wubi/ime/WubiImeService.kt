@@ -68,7 +68,22 @@ class WubiImeService : InputMethodService(), KeyboardListener {
 
     override fun onDestroy() {
         stopDeleteRepeat()
+        engine.onDictionaryReady = null
         super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            DictIndex.shared.invalidate()
+            WubiDictEncoder.clearCache()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        DictIndex.shared.invalidate()
+        WubiDictEncoder.clearCache()
     }
 
     override fun onCreateInputView(): View {
@@ -407,6 +422,7 @@ class WubiImeService : InputMethodService(), KeyboardListener {
                 val deployed = engine.redeploy()
                 UserDictWriter.consumeNeedsDeploy()
                 if (!deployed) UserDictWriter.markNeedsDeploy()
+                DictIndex.shared.preload()
             }
             engine.clearComposition()
             publish()
@@ -975,10 +991,11 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         rankReverts.clear()
         rankCode = keyboard.preedit
         rankRows.clear()
-        displayed.forEachIndexed { i, raw ->
-            val text = raw.trim()
+        val trimmed = displayed.map { it.trim() }
+        val hitsByText = DictIndex.shared.preferredHits(trimmed, rankCode)
+        trimmed.forEachIndexed { i, text ->
             if (text.isEmpty()) return@forEachIndexed
-            val hit = DictIndex.shared.preferredHit(text, rankCode)
+            val hit = hitsByText[text]
             rankRows.add(
                 RankEdit(
                     text = text,
@@ -1016,7 +1033,7 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         if (row.fileName.isEmpty() || row.lineIndex < 0) return
         val file = java.io.File(AppPaths.userDir, row.fileName)
         if (rankReverts.any { it.file.path == file.path && it.lineIndex == row.lineIndex }) return
-        val line = runCatching { file.readLines().getOrNull(row.lineIndex) }.getOrNull() ?: return
+        val line = runCatching { DictIndex.shared.readLineAt(file, row.lineIndex) }.getOrNull() ?: return
         rankReverts.add(RankRevert(file, row.lineIndex, line))
     }
 
@@ -1025,12 +1042,10 @@ class WubiImeService : InputMethodService(), KeyboardListener {
         rankReverts.clear()
         if (reverts.isNotEmpty()) {
             reverts.groupBy { it.file }.forEach { (file, items) ->
-                val lines = file.readLines().toMutableList()
-                items.forEach { item ->
-                    if (item.lineIndex in lines.indices) lines[item.lineIndex] = item.line
-                }
-                file.writeText(lines.joinToString("\n", postfix = "\n"))
+                val updates = items.associate { it.lineIndex to it.line }
+                runCatching { DictIndex.shared.replaceLines(file, updates) }
             }
+            DictIndex.shared.invalidate()
             if (!rankDeployWasPending) UserDictWriter.consumeNeedsDeploy()
         }
         rankDirty = false
