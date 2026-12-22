@@ -151,14 +151,7 @@ object UserDictWriter {
         } else null
         val firstLooksLikeCode = text.all { it.isLetterOrDigit() }
         val secondHasCjk = code.any { it.code in 0x4E00..0x9FFF }
-        // 第四列是备注。扩展词库第五列是线上 id，不当备注。空格旧行仍拼回后面各段。
-        val note = if (parts.size < 4) {
-            ""
-        } else if (line.contains('\t')) {
-            parts[3].replace("\r", "").trim()
-        } else {
-            parts.drop(3).joinToString(" ").replace("\r", "").trim()
-        }
+        val note = if (parts.size >= 4) parts.drop(3).joinToString("\t").replace("\r", "").trim() else ""
         if (firstLooksLikeCode && secondHasCjk) {
             val tmp = text; text = code; code = tmp
         }
