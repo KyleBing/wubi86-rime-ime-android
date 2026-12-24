@@ -48,86 +48,12 @@ object RimeResourceDeployer {
             File(dest, "default.custom.yaml").exists()
         if (ready) {
             disableSchemaAutoSelectIfNeeded(dest)
-            retireHamsterDict(dest)
             return false
         }
         copyBundled(context, overwriteUserDict = false)
         disableSchemaAutoSelectIfNeeded(dest)
-        retireHamsterDict(dest)
         AppPaths.prefs.edit().putInt(STAMP, STAMP_VALUE).apply()
         return true
-    }
-
-    // 旧主词库还引用 iOS 仓词库。去掉引用；里面若还有词条，先并进用户词，再删掉这份文件。
-    fun retireHamsterDict(root: File) {
-        var changed = false
-        root.listFiles()?.forEach { item ->
-            if (!item.name.endsWith(".dict.yaml")) return@forEach
-            val text = runCatching { item.readText() }.getOrNull() ?: return@forEach
-            if (!text.contains("wubi86_jidian_user_hamster")) return@forEach
-            val updated = removingHamsterImport(text)
-            if (updated != text) {
-                item.writeText(updated)
-                changed = true
-            }
-        }
-        val hamster = File(root, "wubi86_jidian_user_hamster.dict.yaml")
-        if (hamster.exists()) {
-            val entries = UserDictWriter.loadDocument(hamster).allEntries
-            if (entries.isNotEmpty()) {
-                mergeHamsterEntries(entries, File(root, "wubi86_jidian_user.dict.yaml"))
-            }
-            hamster.delete()
-            changed = true
-        }
-        if (changed) UserDictWriter.markNeedsDeploy()
-    }
-
-    // 只删 import_tables 里的 hamster 项，正文和其它引用保持不动
-    fun removingHamsterImport(text: String): String {
-        val hadCrlf = text.contains("\r\n")
-        val lines = text.replace("\r\n", "\n").split('\n')
-        val kept = ArrayList<String>(lines.size)
-        var inSection = false
-        var removed = false
-        val header = Regex("^import_tables[ \\t]*:")
-        val nextKey = Regex("^[A-Za-z0-9_]+[ \\t]*:")
-        val item = Regex("^[ \\t]+-[ \\t]+([A-Za-z0-9_.-]+)")
-        for (line in lines) {
-            if (!inSection) {
-                if (header.containsMatchIn(line)) inSection = true
-                kept.add(line)
-                continue
-            }
-            if (nextKey.containsMatchIn(line)) {
-                inSection = false
-                kept.add(line)
-                continue
-            }
-            val match = item.find(line)
-            if (match != null && match.groupValues[1] == "wubi86_jidian_user_hamster") {
-                removed = true
-                continue
-            }
-            kept.add(line)
-        }
-        if (!removed) return text
-        val joined = kept.joinToString("\n")
-        return if (hadCrlf) joined.replace("\n", "\r\n") else joined
-    }
-
-    // 用户词里还没有的仓词条，追加到第一组
-    private fun mergeHamsterEntries(entries: List<UserDictEntry>, file: File) {
-        val doc = if (file.exists()) UserDictWriter.loadDocument(file) else UserDictDocument.empty()
-        val seen = doc.allEntries.map { "${it.text}\t${it.code}" }.toMutableSet()
-        val fresh = entries.filter { seen.add("${it.text}\t${it.code}") }
-        if (fresh.isEmpty()) return
-        if (doc.groups.isEmpty()) {
-            doc.groups.add(UserDictGroup(name = "", entries = fresh.toMutableList()))
-        } else {
-            doc.groups[0].entries.addAll(fresh)
-        }
-        UserDictWriter.saveDocument(doc, file)
     }
 
     fun copyBundled(context: Context, overwriteUserDict: Boolean) {
@@ -141,8 +67,6 @@ object RimeResourceDeployer {
                 target.outputStream().use { output -> input.copyTo(output) }
             }
         }
-        // 复位或补文件后，清掉已废弃的 iOS 仓词库
-        retireHamsterDict(dest)
     }
 
     fun disableSchemaAutoSelectIfNeeded(root: File): Boolean {
